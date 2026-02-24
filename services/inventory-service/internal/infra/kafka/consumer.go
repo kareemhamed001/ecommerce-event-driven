@@ -2,16 +2,13 @@ package kafka
 
 import (
 	"context"
-	"encoding/json"
 	"log"
-	"time"
 
 	"github.com/Shopify/sarama"
-	"github.com/google/uuid"
 	"github.com/kareemhamed001/ecommerce-event-driven/pkg/kafka/client"
 	events "github.com/kareemhamed001/ecommerce-event-driven/pkg/kafka/events"
 	"github.com/kareemhamed001/ecommerce-event-driven/pkg/kafka/topics"
-	redisstore "github.com/kareemhamed001/ecommerce-event-driven/services/inventory-service/internal/infra/persistence/redis"
+	inventoryapp "github.com/kareemhamed001/ecommerce-event-driven/services/inventory-service/internal/application/inventory"
 )
 
 const (
@@ -22,10 +19,10 @@ const (
 type Consumer struct {
 	group    sarama.ConsumerGroup
 	producer sarama.SyncProducer
-	store    *redisstore.Store
+	app      *inventoryapp.Service
 }
 
-func NewConsumer(broker string, store *redisstore.Store) (*Consumer, error) {
+func NewConsumer(broker string, app *inventoryapp.Service) (*Consumer, error) {
 	group, err := client.NewConsumerGroup([]string{broker}, inventoryGroupID)
 	if err != nil {
 		return nil, err
@@ -37,11 +34,11 @@ func NewConsumer(broker string, store *redisstore.Store) (*Consumer, error) {
 		return nil, err
 	}
 
-	return &Consumer{group: group, producer: producer, store: store}, nil
+	return &Consumer{group: group, producer: producer, app: app}, nil
 }
 
 func (c *Consumer) ConsumeOrders(ctx context.Context) error {
-	handler := newOrderHandler(c.producer, c.store)
+	handler := newOrderHandler(c.producer, c.app)
 
 	log.Println("Inventory service consuming orders...")
 
@@ -54,7 +51,7 @@ func (c *Consumer) ConsumeOrders(ctx context.Context) error {
 			return ctx.Err()
 		}
 
-		handler = newOrderHandler(c.producer, c.store)
+		handler = newOrderHandler(c.producer, c.app)
 	}
 }
 
@@ -62,11 +59,11 @@ func (c *Consumer) ConsumeOrders(ctx context.Context) error {
 type OrderHandler struct {
 	ready    chan struct{}
 	producer sarama.SyncProducer
-	store    *redisstore.Store
+	app      *inventoryapp.Service
 }
 
-func newOrderHandler(producer sarama.SyncProducer, store *redisstore.Store) *OrderHandler {
-	return &OrderHandler{ready: make(chan struct{}), producer: producer, store: store}
+func newOrderHandler(producer sarama.SyncProducer, app *inventoryapp.Service) *OrderHandler {
+	return &OrderHandler{ready: make(chan struct{}), producer: producer, app: app}
 }
 
 func (h *OrderHandler) Setup(sarama.ConsumerGroupSession) error {
@@ -80,36 +77,20 @@ func (h *OrderHandler) Cleanup(sarama.ConsumerGroupSession) error {
 
 func (h *OrderHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
 	for msg := range claim.Messages() {
-		var event events.OrderCreatedEvent
-		if err := json.Unmarshal(msg.Value, &event); err != nil {
+		message, err := events.UnmarshalMessage[events.OrderCreatedEvent](msg.Value)
+		if err != nil {
 			log.Printf("Failed to unmarshal event: %v", err)
 			sess.MarkMessage(msg, "")
 			continue
 		}
+		event := message.Payload
 
 		log.Printf("Received OrderCreated: %s", event.OrderID)
-
-		processed, err := h.store.IsEventProcessed(context.Background(), event.EventID)
-		if err != nil {
-			log.Printf("Failed to check processed status for event %s: %v", event.EventID, err)
-			sess.MarkMessage(msg, "")
-			continue
-		}
-
-		if processed {
-			log.Printf("Skipping already processed event %s", event.EventID)
-			sess.MarkMessage(msg, "")
-			continue
-		}
 
 		if err := h.handleOrderCreated(event); err != nil {
 			log.Printf("Failed to reserve inventory for order %s: %v", event.OrderID, err)
 			sess.MarkMessage(msg, "")
 			continue
-		}
-
-		if err := h.store.MarkEventProcessed(context.Background(), event.EventID); err != nil {
-			log.Printf("Failed to mark event as processed %s: %v", event.EventID, err)
 		}
 
 		sess.MarkMessage(msg, "")
@@ -119,24 +100,27 @@ func (h *OrderHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sara
 }
 
 func (h *OrderHandler) handleOrderCreated(event events.OrderCreatedEvent) error {
-	ok, err := h.store.Reserve(context.Background(), event.OrderID, event.Items)
+	outcome, err := h.app.ProcessOrderCreated(context.Background(), event)
 	if err != nil {
 		return err
 	}
-
-	if !ok {
-		log.Printf("Insufficient stock for order %s", event.OrderID)
+	if outcome.Skip {
+		log.Printf("Skipping already processed event %s", event.EventID)
 		return nil
 	}
 
-	reserved := events.InventoryReservedEvent{
-		EventID:   uuid.NewString(),
-		OrderID:   event.OrderID,
-		UserID:    event.UserID,
-		Items:     event.Items,
-		Total:     event.Total,
-		Timestamp: time.Now(),
+	if !outcome.Reserved {
+		log.Printf("Insufficient stock for order %s", event.OrderID)
+		rejected := inventoryapp.BuildRejectedEvent(event, outcome.Reason)
+
+		if err := client.PublishJSON(h.producer, topics.Inventory, event.OrderID, rejected); err != nil {
+			return err
+		}
+
+		return nil
 	}
+
+	reserved := inventoryapp.BuildReservedEvent(event)
 
 	if err := client.PublishJSON(h.producer, topics.Inventory, event.OrderID, reserved); err != nil {
 		return err

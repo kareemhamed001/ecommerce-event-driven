@@ -11,5 +11,7 @@ docker exec kafka kafka-topics --create --if-not-exists --topic payments --boots
 docker exec kafka kafka-topics --create --if-not-exists --topic inventory --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
 docker exec kafka kafka-topics --create --if-not-exists --topic shipping --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
 docker exec kafka kafka-topics --create --if-not-exists --topic notifications --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
+docker exec kafka kafka-topics --create --if-not-exists --topic shipping.dlq --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
+docker exec kafka kafka-topics --create --if-not-exists --topic notifications.dlq --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
 
 echo "Topics created successfully!"

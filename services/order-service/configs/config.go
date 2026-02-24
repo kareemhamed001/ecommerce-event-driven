@@ -13,7 +13,7 @@ type Config struct {
 func LoadConfig() *Config {
 	return &Config{
 		KafkaBroker: getEnv("KAFKA_BROKER", "localhost:9092"),
-		HTTPPort:    getEnv("HTTP_PORT", "8081"),
+		HTTPPort:    getEnv("HTTP_PORT", "8089"),
 		OrderDBDSN:  getEnv("ORDER_DB_DSN", "postgres://order_user:order_pass@localhost:5433/order_db?sslmode=disable"),
 	}
 }

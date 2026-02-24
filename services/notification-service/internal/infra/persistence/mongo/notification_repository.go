@@ -10,8 +10,9 @@ import (
 )
 
 type NotificationRepository struct {
-	client     *mongo.Client
-	collection *mongo.Collection
+	client              *mongo.Client
+	collection          *mongo.Collection
+	processedCollection *mongo.Collection
 }
 
 func NewNotificationRepository(uri, dbName string) (*NotificationRepository, error) {
@@ -29,8 +30,9 @@ func NewNotificationRepository(uri, dbName string) (*NotificationRepository, err
 	}
 
 	return &NotificationRepository{
-		client:     client,
-		collection: client.Database(dbName).Collection("notifications"),
+		client:              client,
+		collection:          client.Database(dbName).Collection("notifications"),
+		processedCollection: client.Database(dbName).Collection("processed_events"),
 	}, nil
 }
 
@@ -41,6 +43,36 @@ func (r *NotificationRepository) SaveNotification(ctx context.Context, topic, ke
 		"payload":     payload,
 		"created_at":  time.Now().UTC(),
 	})
+	return err
+}
+
+func (r *NotificationRepository) IsProcessed(ctx context.Context, eventID, consumerGroup string) (bool, error) {
+	count, err := r.processedCollection.CountDocuments(ctx, bson.M{
+		"event_id":       eventID,
+		"consumer_group": consumerGroup,
+	})
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func (r *NotificationRepository) MarkProcessed(ctx context.Context, eventID, consumerGroup string) error {
+	_, err := r.processedCollection.UpdateOne(
+		ctx,
+		bson.M{
+			"event_id":       eventID,
+			"consumer_group": consumerGroup,
+		},
+		bson.M{
+			"$setOnInsert": bson.M{
+				"event_id":       eventID,
+				"consumer_group": consumerGroup,
+				"processed_at":   time.Now().UTC(),
+			},
+		},
+		options.Update().SetUpsert(true),
+	)
 	return err
 }
 

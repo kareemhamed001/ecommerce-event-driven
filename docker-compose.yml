@@ -65,10 +65,14 @@ services:
       - "5434:5432"
 
   inventory-db:
-    image: redis:7-alpine
+    image: postgres:16
     container_name: inventory-db
+    environment:
+      POSTGRES_DB: inventory_db
+      POSTGRES_USER: inventory_user
+      POSTGRES_PASSWORD: inventory_pass
     ports:
-      - "6380:6379"
+      - "5435:5432"
 
   shipping-db:
     image: mongo:7

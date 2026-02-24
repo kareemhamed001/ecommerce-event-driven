@@ -2,17 +2,13 @@ package kafka
 
 import (
 	"context"
-	"encoding/json"
 	"log"
-	"math/rand"
-	"time"
 
 	"github.com/Shopify/sarama"
-	"github.com/google/uuid"
 	"github.com/kareemhamed001/ecommerce-event-driven/pkg/kafka/client"
 	events "github.com/kareemhamed001/ecommerce-event-driven/pkg/kafka/events"
 	"github.com/kareemhamed001/ecommerce-event-driven/pkg/kafka/topics"
-	paymentpostgres "github.com/kareemhamed001/ecommerce-event-driven/services/payment-service/internal/infra/persistence/postgres"
+	paymentapp "github.com/kareemhamed001/ecommerce-event-driven/services/payment-service/internal/application/payment"
 )
 
 const groupID = "payment-service-group"
@@ -20,15 +16,15 @@ const groupID = "payment-service-group"
 type Consumer struct {
 	group    sarama.ConsumerGroup
 	producer sarama.SyncProducer
-	repo     *paymentpostgres.PaymentRepository
+	app      *paymentapp.Service
 }
 
 type inventoryHandler struct {
 	producer sarama.SyncProducer
-	repo     *paymentpostgres.PaymentRepository
+	app      *paymentapp.Service
 }
 
-func NewConsumer(broker string, repo *paymentpostgres.PaymentRepository) (*Consumer, error) {
+func NewConsumer(broker string, app *paymentapp.Service) (*Consumer, error) {
 	group, err := client.NewConsumerGroup([]string{broker}, groupID)
 	if err != nil {
 		return nil, err
@@ -40,11 +36,11 @@ func NewConsumer(broker string, repo *paymentpostgres.PaymentRepository) (*Consu
 		return nil, err
 	}
 
-	return &Consumer{group: group, producer: producer, repo: repo}, nil
+	return &Consumer{group: group, producer: producer, app: app}, nil
 }
 
 func (c *Consumer) Consume(ctx context.Context) error {
-	handler := &inventoryHandler{producer: c.producer, repo: c.repo}
+	handler := &inventoryHandler{producer: c.producer, app: c.app}
 
 	for {
 		if err := c.group.Consume(ctx, []string{topics.Inventory}, handler); err != nil {
@@ -61,65 +57,40 @@ func (h *inventoryHandler) Cleanup(sarama.ConsumerGroupSession) error { return n
 
 func (h *inventoryHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
 	for msg := range claim.Messages() {
-		var in events.InventoryReservedEvent
-		if err := json.Unmarshal(msg.Value, &in); err != nil {
+		message, err := events.UnmarshalMessage[events.InventoryReservedEvent](msg.Value)
+		if err != nil {
 			log.Printf("payment: failed to decode inventory event: %v", err)
 			sess.MarkMessage(msg, "")
 			continue
 		}
+		in := message.Payload
 
-		processed, err := h.repo.IsProcessed(context.Background(), in.EventID)
+		result, err := h.app.ProcessInventoryReserved(context.Background(), in)
 		if err != nil {
-			log.Printf("payment: failed to check processed event %s: %v", in.EventID, err)
+			log.Printf("payment: failed to process inventory event %s: %v", in.EventID, err)
 			sess.MarkMessage(msg, "")
 			continue
 		}
 
-		if processed {
+		if result.Skip {
 			log.Printf("payment: skipping already processed event %s", in.EventID)
 			sess.MarkMessage(msg, "")
 			continue
 		}
 
-		status := "success"
-		if rand.Intn(100) < 10 {
-			status = "failed"
-		}
-
-		out := events.PaymentProcessedEvent{
-			EventID:   uuid.NewString(),
-			OrderID:   in.OrderID,
-			UserID:    in.UserID,
-			Amount:    in.Total,
-			Status:    status,
-			Timestamp: time.Now(),
-		}
-
-		if err := h.repo.SavePayment(context.Background(), out); err != nil {
-			log.Printf("payment: failed to persist payment event: %v", err)
-		}
-
-		if err := client.PublishJSON(h.producer, topics.Payments, in.OrderID, out); err != nil {
+		if err := client.PublishJSON(h.producer, topics.Payments, in.OrderID, result.Payment); err != nil {
 			log.Printf("payment: failed to publish payment event: %v", err)
 		} else {
-			log.Printf("payment: payment %s for order %s", status, in.OrderID)
+			log.Printf("payment: payment %s for order %s", result.Payment.Status, in.OrderID)
 		}
 
-		if status == "failed" {
-			failed := events.PaymentFailedEvent{
-				EventID:   uuid.NewString(),
-				OrderID:   in.OrderID,
-				UserID:    in.UserID,
-				Amount:    in.Total,
-				Reason:    "card declined",
-				Timestamp: time.Now(),
-			}
-			if err := client.PublishJSON(h.producer, topics.Notifications, in.OrderID, failed); err != nil {
+		if result.FailureNotice != nil {
+			if err := client.PublishJSON(h.producer, topics.Notifications, in.OrderID, result.FailureNotice); err != nil {
 				log.Printf("payment: failed to publish payment failure notification: %v", err)
 			}
 		}
 
-		if err := h.repo.MarkProcessed(context.Background(), in.EventID, groupID); err != nil {
+		if err := h.app.MarkProcessed(context.Background(), in.EventID, groupID); err != nil {
 			log.Printf("payment: failed to mark processed event %s: %v", in.EventID, err)
 		}
 

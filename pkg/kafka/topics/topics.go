@@ -6,4 +6,6 @@ const (
 	Payments      = "payments"
 	Shipping      = "shipping"
 	Notifications = "notifications"
+	ShippingDLQ   = "shipping.dlq"
+	NotifyDLQ     = "notifications.dlq"
 )

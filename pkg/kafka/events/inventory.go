@@ -4,12 +4,29 @@ import (
 	"time"
 )
 
+const (
+	InventoryEventTypeReserved = "inventory_reserved"
+	InventoryEventTypeRejected = "inventory_rejected"
+)
+
 type InventoryReservedEvent struct {
+	Type      string      `json:"type"`
 	EventID   string      `json:"event_id"`
 	OrderID   string      `json:"order_id"`
 	UserID    string      `json:"user_id"`
 	Items     []OrderItem `json:"items"`
 	Total     float64     `json:"total"`
+	Timestamp time.Time   `json:"timestamp"`
+}
+
+type InventoryRejectedEvent struct {
+	Type      string      `json:"type"`
+	EventID   string      `json:"event_id"`
+	OrderID   string      `json:"order_id"`
+	UserID    string      `json:"user_id"`
+	Items     []OrderItem `json:"items"`
+	Total     float64     `json:"total"`
+	Reason    string      `json:"reason"`
 	Timestamp time.Time   `json:"timestamp"`
 }
 

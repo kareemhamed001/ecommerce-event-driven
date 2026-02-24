@@ -1,351 +1,382 @@
-# Ecommerce Event-Driven Architecture Master Tutorial
+# Architect + Backend Engineer Tutorial
 
-This tutorial is a practical guide to master the architectural patterns implemented in this project.
+A practical tutorial for learning how to design, build, and scale an event-driven ecommerce system like this one.
 
-It is written as a hands-on learning path, not just a reference. You will learn:
+This guide is written for two roles at once:
 
-- why each pattern exists,
-- where it appears in this codebase,
-- when to use it in real systems,
-- and how to evolve it for production scale.
+- **System Architect** (system boundaries, trade-offs, reliability, scalability)
+- **Backend Engineer** (implementation, contracts, consistency, operability)
 
 ---
 
 ## Table of Contents
 
-1. [Learning Goals](#learning-goals)
-2. [System Overview](#system-overview)
-3. [Core Concepts and Patterns](#core-concepts-and-patterns)
-   - [Event-Driven Architecture](#1-event-driven-architecture-eda)
-   - [Choreography-Based Saga Flow](#2-choreography-based-saga-flow)
-   - [Database per Service](#3-database-per-service)
-   - [Transactional Outbox](#4-transactional-outbox)
-   - [Idempotent Consumers](#5-idempotent-consumers)
-   - [Kafka Consumer Groups and Partition Keys](#6-kafka-consumer-groups-and-partition-keys)
-   - [Eventual Consistency](#7-eventual-consistency)
-4. [Run the System End-to-End](#run-the-system-end-to-end)
-5. [Pattern-by-Pattern Use Cases](#pattern-by-pattern-use-cases)
-6. [Professional Design Tradeoffs](#professional-design-tradeoffs)
-7. [Production Hardening Roadmap](#production-hardening-roadmap)
-8. [Suggested Exercises to Master the Topics](#suggested-exercises-to-master-the-topics)
+1. [Who This Is For](#who-this-is-for)
+2. [How to Think Before Coding](#how-to-think-before-coding)
+3. [Architecture You Should Know](#architecture-you-should-know)
+4. [Distributed Systems Theory You Must Master](#distributed-systems-theory-you-must-master)
+5. [Concepts Mapped to This Repository](#concepts-mapped-to-this-repository)
+6. [Capacity Planning: Estimating Number of Users](#capacity-planning-estimating-number-of-users)
+7. [Step-by-Step Learning Path (90 Days)](#step-by-step-learning-path-90-days)
+8. [Hands-On Labs in This Project](#hands-on-labs-in-this-project)
+9. [Production Readiness Checklist](#production-readiness-checklist)
+10. [Common Mistakes and How to Avoid Them](#common-mistakes-and-how-to-avoid-them)
 
 ---
 
-## Learning Goals
+## Who This Is For
 
-By the end of this tutorial you should be able to:
+Use this tutorial if you want to move from “I can code services” to “I can design production systems.”
 
-- design a Kafka-driven microservices workflow,
-- separate bounded contexts with database-per-service,
-- prevent dual-write bugs with the outbox pattern,
-- make consumers safe under retries and duplicates,
-- and reason about consistency in distributed systems.
+By the end, you should be able to:
 
----
-
-## System Overview
-
-This project models an ecommerce pipeline:
-
-1. User sends `POST /orders` to Order Service.
-2. Order Service stores order + outbox record.
-3. Outbox relay publishes `OrderCreated` to Kafka.
-4. Inventory Service reserves stock and emits `InventoryReserved`.
-5. Payment Service processes payment and emits `PaymentProcessed`.
-6. Shipping Service emits shipping events.
-7. Notification Service persists and logs outgoing notifications.
-
-### Services and Data Stores
-
-- **Order Service** → PostgreSQL
-- **Inventory Service** → Redis
-- **Payment Service** → PostgreSQL
-- **Shipping Service** → MongoDB
-- **Notification Service** → MongoDB
-
-This separation is intentional and is one of the most important patterns in the project.
+- design event-driven flows with clear service boundaries,
+- reason about consistency and failure handling,
+- estimate traffic and capacity from business inputs,
+- and explain architectural decisions with confidence.
 
 ---
 
-## Core Concepts and Patterns
+## How to Think Before Coding
 
-## 1) Event-Driven Architecture (EDA)
+Start with this sequence every time:
 
-### What it is
+1. **Business outcomes**
+   - What value is delivered? (e.g., successful order fulfillment)
+   - What is critical? (e.g., never double-charge)
 
-Services communicate by publishing and consuming immutable events instead of calling each other directly.
+2. **User journeys**
+   - Create order → reserve stock → pay → ship → notify.
 
-### Why it matters
+3. **System invariants**
+   - Inventory cannot go negative.
+   - Payment side effects must be idempotent.
+   - Order state transitions must be valid.
 
-- Looser coupling between services
-- Better scalability (independent throughput)
-- Better resilience (temporary consumer outages don’t stop producers)
+4. **Non-functional requirements (NFRs)**
+   - Availability target, latency target, data correctness, recovery objectives.
 
-### Where it appears in this project
+5. **Failure modes first**
+   - What if Kafka is down?
+   - What if consumer retries duplicate messages?
+   - What if DB transaction succeeds but publish fails?
 
-- Topics: `orders`, `inventory`, `payments`, `shipping`, `notifications`
-- Event contracts live under `pkg/kafka/events`
-
-### Real-world use case
-
-Any workflow with independent domains and asynchronous steps:
-
-- order fulfillment,
-- payment orchestration,
-- logistics,
-- notifications.
+If you design failure handling first, your architecture becomes production-grade naturally.
 
 ---
 
-## 2) Choreography-Based Saga Flow
+## Architecture You Should Know
 
-### What it is
+### 1) Domain-Driven Design (DDD) and Bounded Contexts
 
-Each service reacts to events and emits the next event. No central orchestrator service.
+- Split domains by language and ownership: Order, Inventory, Payment, Shipping, Notification.
+- Each service owns its model and persistence.
+- Avoid shared database schemas across services.
 
-### Why it matters
+### 2) Event-Driven Architecture (EDA)
 
-- Simple decentralized flow
-- Each service owns a single domain step
+- Services communicate through immutable events.
+- Producers emit facts; consumers react independently.
+- Enables loose coupling and independent scaling.
 
-### Cost
+### 3) Saga Pattern (Choreography)
 
-- Harder to reason about global process state
-- Debugging cross-service timelines requires observability
+- Long-running business process across services.
+- Each step emits the next event.
+- Compensations handle failure paths where needed.
 
-### In this project
+### 4) Clean / Layered Architecture
 
-The order pipeline is a choreography saga where each service advances the process by consuming and publishing events.
+Typical layers per service:
 
----
+- `domain`: business rules
+- `application`: use cases
+- `infra`: DB, Kafka, frameworks
+- `interfaces`: HTTP/message handlers (where applicable)
 
-## 3) Database per Service
+### 5) API + Event Contract Design
 
-### What it is
-
-Each service owns its own persistence technology and schema.
-
-### Why it matters
-
-- Strong service autonomy
-- No shared-schema coupling
-- Independent scaling and release cycles
-
-### In this project
-
-- Orders and Payments use relational consistency (PostgreSQL)
-- Inventory uses atomic counters/fast access (Redis)
-- Shipping and Notifications use document/event style data (MongoDB)
-
-### Use case mapping
-
-- **PostgreSQL**: financial/transactional records, constraints, reporting joins
-- **Redis**: high-throughput counters, reservations, short-lived state
-- **MongoDB**: flexible event documents and append-like storage
+- Version your events (`version`, `type`, `source`, `occurred_at`).
+- Keep contracts explicit and backward compatible.
+- Prefer additive changes; avoid breaking event consumers.
 
 ---
 
-## 4) Transactional Outbox
+## Distributed Systems Theory You Must Master
 
-### Problem solved: Dual-write inconsistency
+### Consistency and Availability
 
-Without outbox, this can happen:
+- CAP theorem (trade-offs under partition).
+- Strong vs eventual consistency.
+- Read-your-writes and monotonic read expectations.
 
-1. write order to DB succeeds,
-2. publish to Kafka fails,
-3. order exists but downstream services never see it.
+### Messaging and Delivery Semantics
 
-### Pattern
+- At-most-once, at-least-once, exactly-once (practical limits).
+- Why most production systems use at-least-once + idempotency.
 
-Write business data and event to an `outbox_events` table in the same transaction, then a relay publishes pending outbox records.
+### Idempotency
 
-### In this project
+- Same message processed multiple times should produce one effect.
+- Use unique event IDs + processed-event store.
 
-Order Service implements outbox to make order creation reliable.
+### Outbox Pattern
 
-### Why this is professional-grade
+- Solve dual-write problem:
+  - Write business record and outbox event in one DB transaction.
+  - Relay publishes reliably from outbox.
 
-It turns a fragile distributed write into a deterministic workflow with retryable publishing.
+### Retry and Backoff
 
----
+- Exponential backoff + jitter.
+- Retry only transient failures.
+- Route poison messages to DLQ.
 
-## 5) Idempotent Consumers
+### Observability
 
-### Problem solved: At-least-once delivery duplicates
+- Structured logs, metrics, traces.
+- Correlation IDs across services.
+- SLI/SLO/error budgets.
 
-Kafka consumers can reprocess messages after rebalance/restart.
+### Scalability Mechanics
 
-### Pattern
-
-Before applying side effects:
-
-1. check if event ID was already processed,
-2. if yes, skip safely,
-3. if no, process and mark processed.
-
-### In this project
-
-- Inventory tracks processed IDs in Redis.
-- Payment tracks processed IDs in PostgreSQL.
-
-### Why it matters
-
-Prevents double-reservation, double-charge, or duplicated downstream effects.
+- Partitioning strategy and message keys.
+- Consumer group horizontal scaling.
+- Backpressure and load shedding.
 
 ---
 
-## 6) Kafka Consumer Groups and Partition Keys
+## Concepts Mapped to This Repository
 
-### Consumer groups
+### Service topology
 
-A group enables horizontal scaling; each partition is processed by one consumer instance in the group.
+- `services/order-service`
+- `services/inventory-service`
+- `services/payment-service`
+- `services/shipping-service`
+- `services/notification-service`
 
-### Message keys
+### Shared platform modules
 
-Using `order_id` as key keeps all events for the same order in the same partition, preserving per-order ordering.
+- Event definitions: `pkg/kafka/events`
+- Topic constants: `pkg/kafka/topics`
+- Kafka client wrapper: `pkg/kafka/client`
 
-### In this project
+### Architecture and standards docs
 
-- Group IDs are service-specific (e.g., `inventory-service-group`)
-- Producer messages are keyed by order ID
+- Architecture roadmap: `docs/architecture/SEPARATION_ROADMAP.md`
+- ADRs: `docs/architecture/adr/`
+- Engineering standards: `docs/engineering/ENGINEERING_STANDARDS.md`
+- Metrics baseline: `docs/ops/BASELINE_METRICS.md`
 
----
+### Patterns present in codebase
 
-## 7) Eventual Consistency
-
-### What it means
-
-State is not globally synchronized instantly across all services.
-
-### Example in this project
-
-Right after order creation, payment/shipping state may not exist yet. They appear as events propagate.
-
-### How to design around it
-
-- return accepted/created response with tracking IDs,
-- build query views/read models if users need consolidated status,
-- design UI for asynchronous updates.
+- Event-driven communication via Kafka topics (`orders`, `inventory`, `payments`, `shipping`, `notifications`).
+- Layered internals in each service (`application`, `domain`, `infra`, etc.).
+- Outbox/idempotency patterns documented and implemented in key flows.
 
 ---
 
-## Run the System End-to-End
+## Capacity Planning: Estimating Number of Users
 
-## 1) Start infrastructure
+Never estimate from intuition alone. Convert business assumptions into technical load.
 
-```bash
-make setup
-make topics
-```
+For a concrete, spreadsheet-ready worksheet with precomputed 10k/100k/1M MAU scenarios, see:
 
-## 2) Run services (separate terminals)
+- `docs/ops/CAPACITY_ESTIMATION_WORKSHEET.md`
 
-```bash
-make run-order
-make run-inventory
-make run-payment
-make run-shipping
-make run-notification
-```
+### Step 1) Start from product assumptions
 
-## 3) Create an order
+Define:
 
-```bash
-curl -X POST http://localhost:8081/orders \
-  -H "Content-Type: application/json" \
-  -d '{
-    "user_id": "user-123",
-    "items": [
-      {"product_id": "prod-1", "quantity": 2, "price": 10.5}
-    ]
-  }'
-```
+- `MAU`: monthly active users
+- `DAU`: daily active users
+- `peak_hour_ratio`: fraction of DAU active during peak hour
+- `actions_per_user_peak_hour`: average key actions in peak hour
 
-## 4) Inspect events
+Example assumptions:
 
-```bash
-docker exec kafka kafka-console-consumer --bootstrap-server localhost:9092 --topic orders --from-beginning
-docker exec kafka kafka-console-consumer --bootstrap-server localhost:9092 --topic inventory --from-beginning
-docker exec kafka kafka-console-consumer --bootstrap-server localhost:9092 --topic payments --from-beginning
-docker exec kafka kafka-console-consumer --bootstrap-server localhost:9092 --topic shipping --from-beginning
-docker exec kafka kafka-console-consumer --bootstrap-server localhost:9092 --topic notifications --from-beginning
-```
+- `MAU = 1,000,000`
+- `DAU = 200,000`
+- `peak_hour_ratio = 0.12`
+- `actions_per_user_peak_hour = 1.8`
 
----
+### Step 2) Convert to request rate
 
-## Pattern-by-Pattern Use Cases
+Peak active users in peak hour:
 
-### Use Case A: “Never lose an order event”
+$$
+PeakUsers = DAU \times peak\_hour\_ratio
+$$
 
-Use **Transactional Outbox**.
+Peak requests per second:
 
-### Use Case B: “Prevent duplicate stock deduction”
+$$
+RPS = \frac{PeakUsers \times actions\_per\_user\_peak\_hour}{3600}
+$$
 
-Use **Idempotent Consumers** + atomic reservation in Redis.
+With above values:
 
-### Use Case C: “Scale payment processing independently”
+$$
+PeakUsers = 200,000 \times 0.12 = 24,000
+$$
 
-Use **Consumer Group scaling** for payment service.
+$$
+RPS = \frac{24,000 \times 1.8}{3600} = 12\ RPS
+$$
 
-### Use Case D: “Store flexible shipping and notification metadata”
+Now add burst/safety factor (2x to 5x):
 
-Use **MongoDB document storage** per service.
+- Planned peak RPS: `24` to `60` RPS.
 
----
+### Step 3) Estimate concurrency
 
-## Professional Design Tradeoffs
+Use Little’s law approximation:
 
-Every architecture choice has tradeoffs:
+$$
+Concurrency \approx RPS \times AvgResponseTime(seconds)
+$$
 
-- **EDA** improves decoupling but adds observability and tracing complexity.
-- **Choreography Saga** reduces central orchestration but can increase flow debugging cost.
-- **Database-per-service** boosts autonomy but raises cross-service query complexity.
-- **Outbox** improves reliability but adds relay component and operational logic.
-- **Idempotency** increases safety but requires event ID conventions and storage overhead.
+If API response time is `250ms = 0.25s` and planned `60 RPS`:
 
-A senior design chooses these consciously based on reliability and scalability goals.
+$$
+Concurrency \approx 60 \times 0.25 = 15
+$$
 
----
+### Step 4) Estimate event throughput for Kafka
 
-## Production Hardening Roadmap
+For each business action, count produced events.
 
-To move from solid MVP to production-grade:
+If each order causes ~4 downstream events on average:
 
-1. Add Dead Letter Topics and retry strategy per service.
-2. Add schema registry or strict versioned event contracts.
-3. Add distributed tracing (OpenTelemetry) with correlation IDs.
-4. Add Prometheus metrics and alerting (lag, error rates, retries).
-5. Add migration tooling (instead of runtime `CREATE TABLE IF NOT EXISTS`).
-6. Add security hardening: authn/authz, secret management, TLS.
-7. Add integration and contract test suites in CI.
+$$
+EventRate \approx OrderRPS \times events\_per\_order
+$$
 
----
+At `60 order RPS`:
 
-## Suggested Exercises to Master the Topics
+$$
+EventRate \approx 60 \times 4 = 240\ events/sec
+$$
 
-1. **Implement DLQ for payment failures**
-   - Create `payments-dlq` topic
-   - Route poisoned events after N retries
+Then size partitions/consumers so sustained throughput is above peak with headroom.
 
-2. **Add Order Status Read Model**
-   - Build a dedicated projection service that subscribes to all order lifecycle events
-   - Serve `GET /orders/:id/status`
+### Step 5) Storage growth estimation
 
-3. **Introduce Event Versioning**
-   - Add `event_version` to all events
-   - Keep backward compatibility in consumers
+$$
+DailyStorage \approx events/day \times avg\_event\_size \times replication\_factor
+$$
 
-4. **Add Compensating Flow**
-   - If payment fails, emit compensation event to release inventory
+Always estimate with p95/p99 load, not only average load.
 
-5. **Benchmark Throughput**
-   - Load test with parallel order creation
-   - Measure partition lag and consumer throughput
+### Step 6) Validate with load tests
+
+- Baseline test (steady load)
+- Stress test (above expected peak)
+- Soak test (long duration)
+- Failure-injection test (broker/db outages)
 
 ---
 
-## Final Note
+## Step-by-Step Learning Path (90 Days)
 
-This project already demonstrates strong architectural direction.
+### Phase 1 (Weeks 1–3): Fundamentals
 
-If you master the patterns in this tutorial (especially outbox + idempotency + database-per-service), you’ll have the core foundation used in many real, high-scale event-driven systems.
+- HTTP, REST semantics, DB transactions, indexing.
+- Kafka basics: topics, partitions, consumer groups, offsets.
+- Go concurrency patterns (contexts, cancellation, worker pools).
+
+### Phase 2 (Weeks 4–6): Architecture Core
+
+- DDD, bounded contexts, aggregate boundaries.
+- Event schema design + versioning strategy.
+- Outbox + idempotent consumer implementation.
+
+### Phase 3 (Weeks 7–9): Reliability and Operations
+
+- Retries, DLQ, timeout budgets, circuit breakers.
+- Observability design: logs, metrics, traces, correlation IDs.
+- Runbooks and incident response drills.
+
+### Phase 4 (Weeks 10–12): Scale and Governance
+
+- Capacity planning and bottleneck analysis.
+- Backpressure, partition strategy, rebalancing impact.
+- ADR writing and architectural review communication.
+
+---
+
+## Hands-On Labs in This Project
+
+### Lab 1: Trace one order end-to-end
+
+- Run all services.
+- Create one order.
+- Follow events across all topics.
+- Document state transitions and timings.
+
+### Lab 2: Verify idempotency behavior
+
+- Replay a known event ID.
+- Confirm no duplicate side effects.
+- Record where deduplication is stored.
+
+### Lab 3: Outbox failure simulation
+
+- Simulate broker unavailability.
+- Verify business transaction commits.
+- Verify outbox relay publishes when broker returns.
+
+### Lab 4: Capacity worksheet
+
+- Build a sheet with assumptions and formulas from this tutorial.
+- Produce scenarios for `10k`, `100k`, `1M` MAU.
+- Convert to RPS, event rate, consumer count, and storage growth.
+
+---
+
+## Production Readiness Checklist
+
+Before calling the system production-ready, confirm:
+
+- [ ] Clear service boundaries and ownership.
+- [ ] Contract versioning policy for all events.
+- [ ] Idempotency for all state-changing consumers.
+- [ ] Outbox or equivalent guarantee for dual-write paths.
+- [ ] Retry + DLQ + poison message handling.
+- [ ] Dashboards for latency, errors, consumer lag, and throughput.
+- [ ] Alerting tied to SLOs, not only host metrics.
+- [ ] Capacity model reviewed and load-tested.
+- [ ] Security baseline (authn/authz, secrets, encryption, audit).
+- [ ] Disaster recovery expectations documented.
+
+---
+
+## Common Mistakes and How to Avoid Them
+
+1. **Designing from technology, not business invariants**
+   - Fix: define critical invariants first.
+
+2. **Assuming “exactly once” everywhere**
+   - Fix: implement idempotency with explicit dedup keys.
+
+3. **Shared DB across microservices**
+   - Fix: enforce data ownership by bounded context.
+
+4. **No schema evolution policy**
+   - Fix: version events and keep changes backward compatible.
+
+5. **No failure testing**
+   - Fix: regularly run outage and replay drills.
+
+---
+
+## How to Use This Tutorial with the Repo
+
+1. Read this tutorial once from top to bottom.
+2. Open `docs/architecture/adr/` and map each ADR to code.
+3. Run the full system and perform Labs 1–4.
+4. Write one new ADR for a trade-off you discover.
+5. Re-estimate capacity monthly as product behavior changes.
+
+If you can explain your choices in terms of invariants, trade-offs, and failure handling, you are thinking like an architect—not only a coder.

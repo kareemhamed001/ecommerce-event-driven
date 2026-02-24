@@ -1,0 +1,30 @@
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - ineffassign
+    - depguard
+
+linters-settings:
+  depguard:
+    rules:
+      domain_no_infra_imports:
+        files:
+          - "**/internal/domain/**/*.go"
+        deny:
+          - pkg: "github.com/gin-gonic/gin"
+            desc: "domain must not import HTTP framework"
+          - pkg: "github.com/Shopify/sarama"
+            desc: "domain must not import Kafka client"
+          - pkg: "database/sql"
+            desc: "domain must not import DB driver APIs"
+      application_no_framework_imports:
+        files:
+          - "**/internal/application/**/*.go"
+        deny:
+          - pkg: "github.com/gin-gonic/gin"
+            desc: "application must stay transport-agnostic"
